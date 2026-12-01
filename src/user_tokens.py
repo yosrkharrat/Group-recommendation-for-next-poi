@@ -1,5 +1,8 @@
 """
-User tokens: one `<user_i>` token per user, living in the same embedding space as the POI tokens.
+Historical POI-derived user vectors, retained for baseline comparisons and diagnostics.
+
+Stage 5 now uses independent MuRE user tokens from mure_user_tokens.py. The
+aggregation functions here also support compare_user_baselines.py.
 
 Why
 ---
@@ -204,20 +207,6 @@ def user_token_table(adapter, user_ball, poi_embs, llm_weight, c=1.0, logmap=Non
     raw_poi = adapter(logmap(poi, c=c)).float()
     raw = adapter(logmap(user_ball.to(device=dev, dtype=torch.float32), c=c)).float()
     return affine_like_pois(raw, raw_poi, llm_weight.float().to(dev))
-
-
-def build_user_tokens(train_df, poi_embs, n_users, adapter, llm_weight, *, top_k=10, c=1.0,
-                      edges=None, smoothing="none", beta=0.5, logmap=None):
-    """Everything the notebook needs in one call. Returns (table, info dict)."""
-    sig, has = user_signatures(train_df, poi_embs, n_users, top_k=top_k, c=c)
-    rel = RELATIONS[smoothing]
-    if rel and edges is None:
-        raise ValueError(f"smoothing={smoothing!r} needs the social edges file")
-    sig_s, has_s, moved = smooth_signatures(sig, has, edges, rel, beta=beta, c=c) if rel else (sig, has, 0)
-    table = user_token_table(adapter, sig_s, poi_embs, llm_weight, c=c, logmap=logmap)
-    info = dict(n_users=n_users, with_history=int(has.sum()), after_smoothing=int(has_s.sum()),
-                moved_by_smoothing=moved, smoothing=smoothing, beta=beta, top_k=top_k)
-    return table, sig_s, info
 
 
 # --------------------------------------------------------------------------

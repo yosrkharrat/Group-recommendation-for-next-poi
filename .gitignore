@@ -67,6 +67,7 @@ data/gowalla_raw/
 # ./_code); outputs/ holds logs, checkpoints and results json from a run.
 _code/
 outputs/
+data/social_graph/*/mure/
 
 # ── Python ─────────────────────────────────────────────────────────────────
 __pycache__/

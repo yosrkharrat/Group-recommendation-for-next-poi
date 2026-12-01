@@ -3,8 +3,24 @@
 Run from the repository root. Commands use Bash on the GPU server.
 Use CUDA-enabled PyTorch; the full fine-tune requires at least 40 GB VRAM.
 
-**Status:** CPU artifacts rebuilt and checked. KGE comparison, embedding retraining and
-fine-tuning under the corrected windows are pending. Existing embeddings are stale.
+**Status:** CPU artifacts rebuilt and checked. MuRE user embeddings are refitted and
+wired into stage 5. The POI KGE comparison/retraining and full LLM fine-tuning under
+the corrected windows remain pending; the shipped POI embeddings are unverified.
+
+**Readiness check, 2026-12-01:** the CPU tests and graph/group/evaluation self-checks
+pass, but this checkout is not ready for end-to-end fine-tuning. The selected POI
+embedding still lacks its provenance sidecar. The checked Python runtime has
+CPU-only PyTorch and lacks the LLM/Jupyter execution dependencies; the local GPU
+has 4 GB, below the full profile's 40 GB requirement. Re-run the corrected-graph
+KGE comparison on the GPU server, install the selected embedding **and sidecar**,
+then run stage 5's smoke profile before the full three-seed experiment.
+
+The user benchmark selected **MuRE for social-link AP** and **node2vec for the
+preference probe**. Stage 5 now uses the requested independent **MuRE user-token
+path**, alongside the unchanged MuRP POI-token path. User tokens default on for
+LLMGPR; `STAGE6B_USER_TOKENS=0` disables them. There is no established downstream
+recommendation winner yet. The historical old-method comparison remains
+ineligible for clean selection.
 
 ## 1. Dependencies and data preparation
 
@@ -75,7 +91,8 @@ assert model is not None, "No model passed selection"
 run = max((r for r in result["per_run"] if r["model"] == model and r["d1_pass"]),
           key=lambda r: r["purity_aligned_at10"])["run"]
 source = root / f"{run}_poi_embs.npy"
-target = Path(f"data/llmgpr/kg_poi/poi_hyperbolic_embs_LLMGPR_{model}.npy")
+suffix = "" if model == "roth" else f"_{model}"
+target = Path(f"data/llmgpr/kg_poi/poi_hyperbolic_embs_LLMGPR{suffix}.npy")
 shutil.copy2(source, target)
 shutil.copy2(str(source) + ".manifest.json", str(target) + ".manifest.json")
 (root / "selected_model.txt").write_text(model)
@@ -83,13 +100,30 @@ print("Selected:", run, "→", target)
 PY
 ```
 
+## 3b. Refit MuRE users on the full audited training graph — CPU
+
+Reuse the completed `outputs/user_graph_euclidean_v2_full/` comparison, or create
+it first with `python src/user_graph_bench.py --out-dir outputs/user_graph_euclidean_v2_full`.
+Then, if the refitted artifact is not already present:
+
+```bash
+python src/refit_user_mure.py --benchmark-dir outputs/user_graph_euclidean_v2_full
+```
+
+This selects the median validation-selected epoch (3 in the current comparison)
+and the fixed first seed (42), then trains on **all 10,603 safe training pairs**.
+It writes vectors, original-user-ID mapping and provenance to
+`data/social_graph/LLMGPR/mure/` (ignored by Git). Transfer that complete folder
+with the data when moving to the GPU server, or refit there. No POI vectors or
+future preference labels are used. A fresh empty output folder is required for
+another refit (`--out-dir`). Stage 5 rejects the benchmark's 80%-edge vectors.
+
 ## 4. Fine-tune — smoke first, then full
 
 ```bash
 export STAGE6B_DATASET=LLMGPR
 export STAGE6B_KGE_MODEL="$(cat outputs/foursquare_kge/selected_model.txt)"
 export STAGE6B_USER_TOKENS=1
-export STAGE6B_SOCIAL_SMOOTHING=copresence
 export STAGE6B_GROUP_OVERLAP=remove
 export STAGE6B_GROUP_SET=llmgpr_match
 export STAGE6B_TRAIN_ON_GROUPS=1
@@ -105,17 +139,24 @@ out of memory, set e.g. `STAGE6B_BATCH_SIZE=8` and `STAGE6B_GRAD_ACCUM=4`, keepi
 at 32. `STAGE6B_BATCH_SIZE=1` is only for a 16 GB card, where the `full` profile is refused anyway;
 at batch 1 the full run takes 16 times as many steps per epoch.
 
-After smoke passes, stop Jupyter and relaunch:
+After smoke passes, stop Jupyter and execute all three training seeds in fresh
+kernels (42, 43, 44), followed by the mean/std summary:
 
 ```bash
 export STAGE6B_RUN_PROFILE=full
 export STAGE6B_OUT_DIR=./outputs/foursquare_window_full
-jupyter lab notebooks/stage5_lbsn_finetune.ipynb
+python src/run_seeds.py --out-root "$STAGE6B_OUT_DIR"
 ```
 
 Use new output directories; do not resume old-graph checkpoints.
+Use a new root when changing configuration. Interrupted seeds are only skipped
+when their saved executed notebook confirms all code cells completed without
+errors. `--force` re-executes a seed but still respects the notebook's checkpoint
+resume setting; use a new output root for fresh training.
 Save the run directory, selected KGE results, embedding and sidecar.
-User tokens are regenerated automatically; no separate user-KGE training is needed.
+The small user projection is initialized automatically and trained with SFT.
+Keep the validated MuRE artifact alongside the POI artifacts for training/resume/evaluation.
+Use a new output root: old checkpoints with POI-derived user tokens are incompatible.
 
 ---
 
@@ -127,7 +168,8 @@ matched-group examples, training on groups and the two-way overlap guard. The fi
 Branched from `llmgpr-gowalla` on 2026-11-19. Stage 5 defaults to Foursquare here
 (`STAGE6B_DATASET=LLMGPR`).
 
-Design decisions (2026-11-19):
+Historical design decisions (2026-11-19; the user representation in items 1 and 4
+is superseded by the independent MuRE path above):
 
 1. The social graph is a weighted user–user **adjacency**, not a second embedding. Members
    already live in the POI space through their signatures.
@@ -236,20 +278,31 @@ was guarded, which left 830 check-ins of three-city evaluation outings in.)
 Rebuild: `python src/build_social_graph.py` (~40 s; `--self-check` first).
 
 ### User tokens
-Each user becomes one `<user_i>` token in the POI token space:
 
-1. The gyromidpoint of their top-10 train POIs.
-2. Optionally pulled towards their ties (one hop, neighbours' mass `beta`).
-3. The supervisor's trained alignment adapter and the **same** affine as `W_POI`.
+Separate Euclidean user-graph embeddings can now be compared with
+`src/user_graph_bench.py` (DeepWalk-SGNS, node2vec, LINE-1st, MuRE, DistMult,
+RESCAL; seeds 42–44; structural/collapse and held-out preference probes).
+See [the comparison protocol](docs/USER_GRAPH_EMBEDDINGS.md). MuRE is refitted on
+all safe social edges before being used by stage 5.
+`src/compare_user_baselines.py` evaluates the existing signatures on the saved
+benchmark tasks. It requires a matching POI provenance sidecar for a clean run;
+the shipped unverified artifact is only usable in explicitly historical reports.
 
-The notebook asserts that POI points pushed through the user path reproduce `W_POI`. Prompts
-gain `[user] <user_i>` and `[member N] <user_i>`.
+Each `<user_i>` uses a frozen 64-dimensional MuRE social vector and one trainable
+linear projection to the LLM's 2,048 dimensions (`src/mure_user_tokens.py`).
+The source features are standardized with full-training-graph statistics; the
+projection is initialized at the original LLM embedding scale and learns from
+the next-POI objective. The 1,755 users outside this social graph share a trainable
+fallback vector. No POI signatures, hyperbolic log map, or POI alignment adapter
+are used in this user path. POI tokens retain their existing construction.
 
-Offline check (`python src/user_tokens.py --diagnose`, no LLM). On the MuRP embeddings, every
-relation moves users closer to their next new POI and shuffled ties move them away, so the gain is
-social. **Co-presence** gains most per moved user (+30% MRR at beta 1); friendship helps a little;
-`both` has the best all-user MRR. On RefH, friendship hurt, so the stage 5 ablation decides.
-Recommended: `STAGE6B_SOCIAL_SMOOTHING=copresence`.
+Both user and POI tokens occur in the same individual/group prompts. The source
+MuRE vectors are buffers, while the projection and fallback join the existing
+head optimizer. Checkpoints include their state and source-artifact identity;
+resume refuses mismatched artifacts or old user-token configurations.
+`STAGE6B_USER_EMBEDDINGS` optionally sets an explicit artifact path (use an absolute
+path for headless notebook execution). The artifact, ID mapping and sidecar must
+match the current social graph and exclusion policy.
 
 ### Group-outing overlap (`STAGE6B_GROUP_OVERLAP`)
 A group check-in is built from its members' own check-ins. A group's held-out outing is therefore
@@ -319,15 +372,16 @@ Stage 5 then:
 ## Running stage 5
 
 ```bash
-STAGE6B_USER_TOKENS=1 STAGE6B_SOCIAL_SMOOTHING=copresence   # + STAGE6B_SOCIAL_BETA (default 1.0)
+STAGE6B_USER_TOKENS=1                               # MuRE users + trainable projection
 STAGE6B_GROUP_OVERLAP=remove                          # remove | keep (LLMGPR's protocol)
 STAGE6B_GROUP_SET=llmgpr_match                        # llmgpr_match | social
 STAGE6B_TRAIN_ON_GROUPS=1                             # 1 | 0 (0 = the model never sees a group prompt)
 STAGE6B_RUN_PROFILE=smoke                             # full | probe | smoke (full needs >= 40 GB)
 ```
 
-The ablation grid is `STAGE6B_TRAIN_ON_GROUPS` = `0` / `1`, `STAGE6B_USER_TOKENS=0`, then `1` with
-`STAGE6B_SOCIAL_SMOOTHING` = `none` / `friends` / `copresence` / `both`. The comparison with LLMGPR
+The current ablation grid is `STAGE6B_TRAIN_ON_GROUPS` = `0` / `1` and
+`STAGE6B_USER_TOKENS` = `0` / `1`. The old `STAGE6B_SOCIAL_SMOOTHING` and
+`STAGE6B_SOCIAL_BETA` settings are no longer part of the notebook. The comparison with LLMGPR
 reports `STAGE6B_GROUP_OVERLAP` = `keep` and `remove`.
 
 ## Status (2026-11-22)
