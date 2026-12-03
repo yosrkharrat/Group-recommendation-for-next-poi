@@ -14,6 +14,9 @@ Variants are the test results the notebook already writes:
   group       section 11b group test                 acc1, acc5, acc10, mrr
 and, in their own tables (different metrics), section 11c's LLMGPR comparison protocol:
   individual / group                                  HR@5, NDCG@5, HR@10, NDCG@10
+and section 11d's ME-DLM edit refinement, one row per (task, protocol, step) -- slot0 is the
+paper metric on the same examples, E0 the draft, E1.. the edit steps:
+  "individual cp E1", "group full slot0", ...         acc1..mrr and HR/NDCG@5/10
 
 The notebook fixes DATA_SEED, so every seed is scored on the same test examples and the same 11c
 candidates; the spread is the training randomness only (initial weights, data order).
@@ -30,6 +33,7 @@ import pandas as pd
 SEEDS = [42, 43, 44]
 METRICS = ["acc1", "acc5", "acc10", "mrr"]
 CP_METRICS = ["HR@5", "NDCG@5", "HR@10", "NDCG@10"]
+REFINE_METRICS = METRICS + CP_METRICS
 
 
 def _read(path):
@@ -73,6 +77,29 @@ def load_runs(out_root, dataset, condition="hyperbolic", seeds=SEEDS):
     return pd.DataFrame(rows), pd.DataFrame(cp_rows), missing
 
 
+def load_refine(out_root, dataset, condition="hyperbolic", seeds=SEEDS):
+    """Per-seed rows of section 11d (edit_refine_results_*.json); empty frame when absent."""
+    rows = []
+    for seed in seeds:
+        p = os.path.join(out_root, f"seed_{seed}", f"edit_refine_results_{dataset}_{condition}.json")
+        res = _read(p)
+        _check_seed(res, seed, p)
+        if res is None:
+            continue
+        for task in ("individual", "group"):
+            t = res.get(task)
+            if not t:
+                continue
+            for proto, key in (("cp", "comparison_protocol"), ("full", "full_catalogue")):
+                variants = [("slot0", t["slot0"].get(key))] + \
+                           [(f"E{st['E']}", st.get(key)) for st in t["steps"]]
+                for name, m in variants:
+                    if m:
+                        rows.append({"seed": seed, "variant": f"{task} {proto} {name}", "n": m["n"],
+                                     **{k: m[k] for k in REFINE_METRICS if k in m}})
+    return pd.DataFrame(rows)
+
+
 def mean_std(per_seed, metrics):
     """seed.ipynb: per_seed.groupby("variant")[METRICS].agg(["mean", "std"])."""
     if per_seed.empty:
@@ -87,6 +114,8 @@ def summarize(out_root, dataset, condition="hyperbolic", seeds=SEEDS, save=True)
     per_seed, cp_per_seed, missing = load_runs(out_root, dataset, condition, seeds)
     summary = mean_std(per_seed, METRICS)
     cp_summary = mean_std(cp_per_seed, CP_METRICS)
+    refine_per_seed = load_refine(out_root, dataset, condition, seeds)
+    refine_summary = mean_std(refine_per_seed, REFINE_METRICS)
     if missing:
         print(f"[seeds] WARNING: no results for seed(s) {missing} under {out_root} -- "
               f"the mean +- std below covers {len(seeds) - len(missing)} of {len(seeds)} seeds")
@@ -97,9 +126,14 @@ def summarize(out_root, dataset, condition="hyperbolic", seeds=SEEDS, save=True)
             cp_per_seed.to_csv(os.path.join(out_root, f"comparison_protocol_per_seed_{dataset}.csv"),
                                index=False)
             cp_summary.to_csv(os.path.join(out_root, f"comparison_protocol_{dataset}.csv"))
+        if not refine_per_seed.empty:
+            refine_per_seed.to_csv(os.path.join(out_root, f"edit_refine_per_seed_{dataset}.csv"),
+                                   index=False)
+            refine_summary.to_csv(os.path.join(out_root, f"edit_refine_{dataset}.csv"))
         print(f"[seeds] saved: {out_root}")
     return dict(per_seed=per_seed, summary=summary, cp_per_seed=cp_per_seed,
-                cp_summary=cp_summary, missing=missing)
+                cp_summary=cp_summary, refine_per_seed=refine_per_seed,
+                refine_summary=refine_summary, missing=missing)
 
 
 def _self_check():
@@ -118,6 +152,18 @@ def _self_check():
         assert round(s[("acc1", "mean")], 4) == 0.4004, s
         assert round(s[("acc1", "std")], 4) == 0.0037, s
         assert int(s[("n_seeds", "")]) == 3 and out["missing"] == []
+        assert out["refine_per_seed"].empty          # no 11d files -> no refinement table
+        for seed, a in acc1.items():
+            m = dict(n=5, acc1=a, acc5=a, acc10=a, mrr=a, **{"HR@5": a, "NDCG@5": a, "HR@10": a, "NDCG@10": a})
+            with open(os.path.join(root, f"seed_{seed}", "edit_refine_results_X_hyperbolic.json"), "w") as f:
+                json.dump(dict(seed=seed, individual=dict(
+                    slot0=dict(comparison_protocol=m, full_catalogue=m),
+                    steps=[dict(E=0, comparison_protocol=m, full_catalogue=m),
+                           dict(E=1, comparison_protocol=m)])), f)
+        r = summarize(root, "X", save=False)["refine_summary"]
+        assert set(r.index) == {"individual cp slot0", "individual full slot0", "individual cp E0",
+                                "individual full E0", "individual cp E1"}, r.index
+        assert round(r.loc["individual cp E1", ("HR@10", "mean")], 4) == 0.4004, r
         # a file in the wrong seed folder must be refused
         with open(os.path.join(root, "seed_43", "stage6b_results_X_hyperbolic.json"), "w") as f:
             json.dump(dict(seed=42, test=dict(n=5, acc1=0, acc5=0, acc10=0, mrr=0)), f)
@@ -142,6 +188,6 @@ if __name__ == "__main__":
     else:
         r = summarize(a.out_root, a.dataset, a.condition, a.seeds)
         with pd.option_context("display.width", 200, "display.max_columns", 50):
-            for k in ("per_seed", "summary", "cp_per_seed", "cp_summary"):
+            for k in ("per_seed", "summary", "cp_per_seed", "cp_summary", "refine_summary"):
                 if not r[k].empty:
                     print(f"\n== {k}\n{r[k].round(4)}")

@@ -90,7 +90,7 @@ def main():
     r = SS.summarize(out_root, dataset, condition, a.seeds)
     import pandas as pd
     with pd.option_context("display.width", 200, "display.max_columns", 50):
-        for k in ("per_seed", "summary", "cp_per_seed", "cp_summary"):
+        for k in ("per_seed", "summary", "cp_per_seed", "cp_summary", "refine_summary"):
             if not r[k].empty:
                 print(f"\n== {k}\n{r[k].round(4)}")
 

@@ -22,5 +22,6 @@ scipy
 networkx                # build_groups.py --group-source social
 python-dotenv           # optional: lets the notebook read HF_TOKEN from a .env file
 
-# src/run_seeds.py: runs the notebook once per seed (headless execution)
+# src/run_seeds.py: runs the notebook once per seed (headless execution, in a fresh python3 kernel)
 nbconvert
+ipykernel
